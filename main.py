@@ -2,15 +2,16 @@
 
 Draws a dense newspaper front page (1024x1024 PNG) from the embedded
 stories.json and writes it to /output/entry.png (or MAKEFUN_OUTPUT_DIR).
-Standard library + Pillow only; no network, no clock, no randomness, so two
-runs write byte-identical output.
+Pure Python standard library: no Pillow, no network, no clock, no
+randomness, so two runs write byte-identical output in the grader's
+stdlib-only sandbox. Text uses a built-in 5x7 bitmap font.
 """
 
 import json
 import os
+import struct
+import zlib
 from pathlib import Path
-
-from PIL import Image, ImageDraw, ImageFont
 
 W, H = 1024, 1024
 MARGIN = 26
@@ -30,8 +31,95 @@ RULE = (120, 114, 100)
 ROOT = Path(__file__).resolve().parent
 
 
+# 5x7 bitmap font: each glyph is 35 bits, 7 rows of 5, row-major.
+# Lowercase renders as uppercase; anything unlisted renders blank.
+GLYPHS = {
+    "A": "01110100011000111111100011000110001",
+    "B": "11110100011000111110100011000111110",
+    "C": "01110100011000010000100001000101110",
+    "D": "11110100011000110001100011000111110",
+    "E": "11111100001000011110100001000011111",
+    "F": "11111100001000011110100001000010000",
+    "G": "01110100011000010111100011000101111",
+    "H": "10001100011000111111100011000110001",
+    "I": "01110001000010000100001000010001110",
+    "J": "00111000100001000010000101001001100",
+    "K": "10001100101010011000101001001010001",
+    "L": "10000100001000010000100001000011111",
+    "M": "10001110111010110101100011000110001",
+    "N": "10001110011010110011100011000110001",
+    "O": "01110100011000110001100011000101110",
+    "P": "11110100011000111110100001000010000",
+    "Q": "01110100011000110001101011001001101",
+    "R": "11110100011000111110101001001010001",
+    "S": "01111100001000001110000010000111110",
+    "T": "11111001000010000100001000010000100",
+    "U": "10001100011000110001100011000101110",
+    "V": "10001100011000110001100010101000100",
+    "W": "10001100011000110101101011101110001",
+    "X": "10001100010101000100010101000110001",
+    "Y": "10001100010101000100001000010000100",
+    "Z": "11111000010001000100010001000011111",
+    "0": "01110100011001110101110011000101110",
+    "1": "00100011000010000100001000010001110",
+    "2": "01110100010000100110010001000011111",
+    "3": "11111000100010000010000011000101110",
+    "4": "00010001100101010010111110001000010",
+    "5": "11111100001111000001000011000101110",
+    "6": "00110010001000011110100011000101110",
+    "7": "11111000010001000100010000100001000",
+    "8": "01110100011000101110100011000101110",
+    "9": "01110100011000101111000010001001100",
+    " ": "00000000000000000000000000000000000",
+    ".": "00000000000000000000000000110001100",
+    ",": "00000000000000000000011000010001000",
+    ":": "00000011000110000000011000110000000",
+    ";": "00000011000110000000011000010001000",
+    "!": "00100001000010000100001000000000100",
+    "?": "01110100010000100110001000000000100",
+    "-": "00000000000000001110000000000000000",
+    "'": "00100001000100000000000000000000000",
+    '"': "01010010100000000000000000000000000",
+    "(": "00010001000100001000010000010000010",
+    ")": "01000001000001000010000100010001000",
+    "%": "11001110100001000100010000101110011",
+    "$": "00100011111010001110001011111000100",
+    "/": "00001000100001000100010000100010000",
+    "&": "01100100101010001000101011001001101",
+    "+": "00000001000010001110001000010000000",
+    "=": "00000000001111100000111110000000000",
+    "·": "00000000000000001100011000000000000",
+    "–": "00000000000000001110000000000000000",
+    "—": "00000000000000011111000000000000000",
+    "€": "00110010011000011110100000100100110",
+    "•": "00000000000111001110011100000000000",
+}
+
+
+def glyph_rows(ch):
+    bits = GLYPHS.get(ch.upper(), GLYPHS[" "])
+    return [bits[r * 5:(r + 1) * 5] for r in range(7)]
+
+
+class Font:
+    """Bitmap font at an integer scale; advance is 6 * scale px."""
+
+    def __init__(self, scale):
+        self.scale = scale
+
+    def getlength(self, text):
+        return max(0, len(text) * 6 * self.scale - self.scale)
+
+
 def font(name, size):
-    return ImageFont.truetype(str(ROOT / "fonts" / name), size)
+    # Scale picks: title 7, headings 2, body 1. Size 14 is the lead
+    # summary, which is drawn as one unwrapped line, so it stays at 1
+    # to fit the page width.
+    if size >= 50:
+        return Font(7)
+    if size >= 13 and size != 14:
+        return Font(2)
+    return Font(1)
 
 
 F_TITLE = font("DejaVuSerif-Bold.ttf", 54)
@@ -61,6 +149,119 @@ def wrap(text, fnt, width):
     if cur:
         lines.append(cur)
     return lines
+
+
+class Canvas:
+    """RGB pixel buffer with clipping; origin is the top-left."""
+
+    def __init__(self, w, h, bg):
+        self.w = w
+        self.h = h
+        self.px = bytearray(bg * (w * h))
+
+    def set(self, x, y, color):
+        x, y = int(x), int(y)
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.px[i:i + 3] = bytes(color)
+
+    def fill_rect(self, x0, y0, x1, y1, color):
+        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+        for yy in range(max(0, y0), min(self.h, y1 + 1)):
+            base = yy * self.w
+            for xx in range(max(0, x0), min(self.w, x1 + 1)):
+                i = (base + xx) * 3
+                self.px[i:i + 3] = bytes(color)
+
+
+class Draw:
+    """Minimal draw adapter over a Canvas (text/line/rect/ellipse)."""
+
+    def __init__(self, canvas):
+        self.cv = canvas
+
+    def text(self, xy, s, font, fill):
+        x, y = xy
+        scale = font.scale
+        for ch in s:
+            for r, row in enumerate(glyph_rows(ch)):
+                for c, bit in enumerate(row):
+                    if bit == "1":
+                        self.cv.fill_rect(x + c * scale, y + r * scale,
+                                          x + c * scale + scale - 1,
+                                          y + r * scale + scale - 1, fill)
+            x += 6 * scale
+
+    def line(self, xy, fill, width=1):
+        x0, y0, x1, y1 = xy
+        dx, dy = abs(x1 - x0), abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err, x, y = dx - dy, x0, y0
+        half = width // 2
+        while True:
+            self.cv.fill_rect(x - half, y - half, x - half + width - 1,
+                              y - half + width - 1, fill)
+            if x == x1 and y == y1:
+                break
+            e2 = 2 * err
+            if e2 > -dy:
+                err -= dy
+                x += sx
+            if e2 < dx:
+                err += dx
+                y += sy
+
+    def rectangle(self, xy, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = xy
+        if fill is not None:
+            self.cv.fill_rect(x0, y0, x1, y1, fill)
+        if outline is not None:
+            for w in range(width):
+                self.cv.fill_rect(x0 + w, y0 + w, x1 - w, y0 + w, outline)
+                self.cv.fill_rect(x0 + w, y1 - w, x1 - w, y1 - w, outline)
+                self.cv.fill_rect(x0 + w, y0 + w, x0 + w, y1 - w, outline)
+                self.cv.fill_rect(x1 - w, y0 + w, x1 - w, y1 - w, outline)
+
+    def ellipse(self, xy, outline=None, fill=None, width=1):
+        x0, y0, x1, y1 = xy
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        rx = (x1 - x0) / 2.0
+        ry = (y1 - y0) / 2.0
+        if rx <= 0 or ry <= 0:
+            return
+        for yy in range(y0, y1 + 1):
+            for xx in range(x0, x1 + 1):
+                q = ((xx + 0.5 - cx) / rx) ** 2 + ((yy + 0.5 - cy) / ry) ** 2
+                if fill is not None and q <= 1.0:
+                    self.cv.set(xx, yy, fill)
+                elif outline is not None:
+                    band = max(1.0 / rx, 1.0 / ry) * width
+                    if abs(q - 1.0) <= band:
+                        self.cv.set(xx, yy, outline)
+
+    def point(self, xy, fill):
+        self.cv.set(xy[0], xy[1], fill)
+
+
+def png_bytes(cv):
+    """Deterministic 8-bit RGB PNG: filter-0 rows, zlib level 6."""
+    raw = bytearray()
+    stride = cv.w * 3
+    for y in range(cv.h):
+        raw.append(0)
+        raw += cv.px[y * stride:(y + 1) * stride]
+    data = zlib.compress(bytes(raw), 6)
+
+    def chunk(kind, payload):
+        out = struct.pack(">I", len(payload)) + kind + payload
+        return out + struct.pack(">I", zlib.crc32(kind + payload)
+                                 & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", cv.w, cv.h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", data) + chunk(b"IEND", b""))
 
 
 def draw_globe(d, cx, cy, r):
@@ -108,16 +309,16 @@ def draw_stadium(d, x, y, w):
 
 def main():
     data = json.loads((ROOT / "stories.json").read_text(encoding="utf-8"))
-    img = Image.new("RGB", (W, H), PAPER)
-    d = ImageDraw.Draw(img)
+    img = Canvas(W, H, PAPER)
+    d = Draw(img)
 
     # --- masthead ------------------------------------------------------
     draw_globe(d, 66, 50, 32)
     title = data["masthead"]
     tw = F_TITLE.getlength(title)
     d.text(((W - tw) / 2, 14), title, font=F_TITLE, fill=INK)
-    d.text((W - MARGIN - 148, 30), "No. 331", font=F_KICKER, fill=GREY)
-    d.text((W - MARGIN - 148, 50), "PRICE: ONE DAY", font=F_KICKER,
+    d.text((W - MARGIN - 182, 30), "No. 331", font=F_KICKER, fill=GREY)
+    d.text((W - MARGIN - 182, 50), "PRICE: ONE DAY", font=F_KICKER,
            fill=GREY)
     d.line([MARGIN, 96, W - MARGIN, 96], fill=INK, width=2)
     dateline = data["dateline"]
@@ -181,8 +382,8 @@ def main():
 
     outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(outdir, exist_ok=True)
-    img.save(os.path.join(outdir, "entry.png"), format="PNG",
-             optimize=True)
+    with open(os.path.join(outdir, "entry.png"), "wb") as f:
+        f.write(png_bytes(img))
 
 
 if __name__ == "__main__":
